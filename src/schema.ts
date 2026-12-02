@@ -20,9 +20,9 @@ import { Datafile } from './types';
 const isRef = (obj: unknown): boolean =>
   obj !== null &&
   typeof obj === 'object' &&
-  obj.constructor === Object &&
+  Object.getPrototypeOf(obj) === Object.prototype &&
   Object.keys(obj).length === 1 &&
-  '$ref' in obj;
+  Object.prototype.hasOwnProperty.call(obj, '$ref');
 
 // object types helpers
 const addObjectType = (
@@ -151,17 +151,15 @@ const resolveValue = (
   }
 
   if (isNonEmptyArray(val)) {
-    // are all the elements of this array references?
-    const checkRefs = val.map(isRef);
-
-    // if there are elements that aren't references return the array as is
-    if (checkRefs.includes(false)) {
+    // if there are elements that aren't references (or null) return the
+    // array as is
+    if (!val.every((x: unknown) => x === null || isRef(x))) {
       return val;
     }
 
-    // resolve all the elements of the array
-    let arrayResolve = val.map((x: db.Referencing) =>
-      db.resolveRef(app.get('bundles')[bundleSha], x),
+    // resolve all the reference elements of the array, keeping nulls
+    let arrayResolve = val.map((x: db.Referencing | null) =>
+      x === null ? null : db.resolveRef(app.get('bundles')[bundleSha], x),
     );
 
     // `info.returnType` has information about what the GraphQL schema expects

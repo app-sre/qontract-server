@@ -42,6 +42,7 @@ describe('default resolver', () => {
         type: new GraphQLList(new GraphQLNonNull(GraphQLString)),
         resolve: resolver,
       },
+      children: { type: new GraphQLList(Child), resolve: resolver },
     },
   });
   const schema = new GraphQLSchema({ query: Query });
@@ -84,5 +85,19 @@ describe('default resolver', () => {
       'Cannot return null for non-nullable field Query.values.',
     ]);
     expect(result.data).to.deep.equal({ values: null });
+  });
+
+  it('resolves references in a list that contains null', async () => {
+    const result = await graphql({
+      schema,
+      source: '{ children { name } }',
+      rootValue: { children: [{ $ref: '/referenced.yml' }, null] },
+      contextValue: { schemas: [] },
+    });
+
+    expect(result.errors).to.equal(undefined);
+    expect(result.data).to.deep.equal({
+      children: [{ name: 'from reference' }, null],
+    });
   });
 });
