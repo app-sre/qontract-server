@@ -16,6 +16,9 @@ import microdiff from 'microdiff';
 // sha expiration time (in ms). Defaults to 20m.
 const BUNDLE_SHA_TTL = Number(process.env.BUNDLE_SHA_TTL) || 20 * 60 * 1000;
 
+// Matches /graphqlsha/<sha> request paths (no query string) and captures the sha.
+const GRAPHQL_SHA_PATH = /^\/graphqlsha\/([^/]+)/;
+
 interface IContext {
   schemas: string[];
 }
@@ -252,11 +255,13 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
         req.url = `/graphqlsha/${bundleSha}${qs}`;
       }
 
-      const graphqlshaMatch = req.url.match(/^\/graphqlsha\/([^/?]+)/);
+      const graphqlshaMatch = req.path.match(GRAPHQL_SHA_PATH);
       if (graphqlshaMatch) {
         const sha = graphqlshaMatch[1];
-        if (app.get('bundleCache')[sha]) {
-          app.get('bundleCache')[sha].expiration = Date.now() + BUNDLE_SHA_TTL;
+        res.locals.bundleSha = sha;
+        const bundleCache = app.get('bundleCache');
+        if (Object.prototype.hasOwnProperty.call(bundleCache, sha)) {
+          bundleCache[sha].expiration = Date.now() + BUNDLE_SHA_TTL;
         }
       }
 
@@ -273,9 +278,8 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
       res: express.Response,
       next: express.NextFunction,
     ) => {
-      const match = req.url.match(/^\/graphqlsha\/([^/?]+)/);
-      if (match) {
-        const sha = match[1];
+      const sha = res.locals.bundleSha;
+      if (sha) {
         const handler = app.get('shaRouters').get(sha);
         if (handler) {
           handler(req, res, next);
