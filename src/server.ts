@@ -21,6 +21,7 @@ const GRAPHQL_SHA_PATH = /^\/graphqlsha\/([^/]+)/;
 
 interface IContext {
   schemas: string[];
+  schemaSet: Set<string>;
 }
 
 // Interfaces
@@ -64,6 +65,43 @@ export function excludeEmptyObjectInArray(data: any): any {
   }
   return result;
 }
+
+// In-place variant for freshly-allocated GraphQL response trees produced by
+// Apollo execution. Avoids cloning every object and array in large responses
+// while producing the exact same result as excludeEmptyObjectInArray.
+const stripEmptyObjectsInArrayInPlace = (data: any): any => {
+  if (data === null || typeof data !== 'object') {
+    return data;
+  }
+  if (Array.isArray(data)) {
+    let write = 0;
+    for (let i = 0; i < data.length; i++) {
+      const item = data[i];
+      if (!isEmptyObject(item)) {
+        if (item !== null && typeof item === 'object') {
+          stripEmptyObjectsInArrayInPlace(item);
+        }
+        if (write !== i) {
+          data[write] = item;
+        }
+        write++;
+      }
+    }
+    if (write !== data.length) {
+      data.length = write;
+    }
+    return data;
+  }
+  for (const key in data) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) {
+      const val = data[key];
+      if (val !== null && typeof val === 'object') {
+        stripEmptyObjectsInArrayInPlace(val);
+      }
+    }
+  }
+  return data;
+};
 
 // builds and starts the ApolloServer for the specific bundleSha
 const buildApolloServer = async (
@@ -116,17 +154,20 @@ const buildApolloServer = async (
                         operation: labels.operation,
                       });
                     try {
-                      response.body.singleResult.data =
-                        excludeEmptyObjectInArray(
-                          response.body.singleResult.data,
-                        );
+                      stripEmptyObjectsInArrayInPlace(
+                        response.body.singleResult.data,
+                      );
                     } finally {
                       endPostprocess();
                     }
                   }
+                  const schemas =
+                    contextValue.schemaSet.size > 0
+                      ? Array.from(contextValue.schemaSet)
+                      : contextValue.schemas;
                   response.body.singleResult.extensions = {
                     ...response.body.singleResult.extensions,
-                    schemas: contextValue.schemas,
+                    schemas,
                   };
                 }
                 outcome = requestContext.errors?.length ? 'error' : 'success';
@@ -152,7 +193,10 @@ const registerApolloServer = (
   server: ApolloServer<IContext>,
 ) => {
   const middleware = expressMiddleware(server, {
-    context: async (): Promise<IContext> => ({ schemas: [] }),
+    context: async (): Promise<IContext> => ({
+      schemas: [],
+      schemaSet: new Set<string>(),
+    }),
   });
   const expiration = Date.now() + BUNDLE_SHA_TTL;
 
@@ -198,6 +242,11 @@ const removeExpiredBundles = (app: express.Express) => {
 
       // remove from objectInterfaces
       delete app.get('objectInterfaces')[sha];
+
+      // remove from gqlTypeConfs
+      if (app.get('gqlTypeConfs')) {
+        delete app.get('gqlTypeConfs')[sha];
+      }
     }
   }
 };
