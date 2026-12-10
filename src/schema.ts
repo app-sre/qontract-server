@@ -384,14 +384,7 @@ const getGraphqlTypeForDatafileSchema = (
   datafileSchema: string,
 ) => app.get('datafileSchemas')[bundleSha][datafileSchema];
 
-// synthetic field resolver
-const resolveSyntheticField = (
-  bundle: db.Bundle,
-  path: string,
-  schema: string,
-  subAttr: string,
-): Datafile[] =>
-  bundle.syntheticBackRefTrie.getDatafiles(schema, subAttr.split('.'), path);
+const EMPTY_DATAFILES: Datafile[] = Object.freeze([]) as Datafile[];
 
 const resolveDatafileSchemaField = (
   bundle: db.Bundle,
@@ -539,13 +532,14 @@ const createSchemaType = (
           );
       } else if (fieldInfo.synthetic) {
         // synthetic
-        fieldDef.resolve = (root: any) =>
-          resolveSyntheticField(
-            app.get('bundles')[bundleSha],
-            root.path,
+        const lookupMap = app
+          .get('bundles')
+          [bundleSha].syntheticBackRefTrie.getLookupMap(
             fieldInfo.synthetic.schema,
-            fieldInfo.synthetic.subAttr,
+            fieldInfo.synthetic.subAttr.split('.'),
           );
+        fieldDef.resolve = (root: any) =>
+          lookupMap?.get(root.path) ?? EMPTY_DATAFILES;
       } else if (fieldInfo.isResource) {
         if (fieldInfo.type === 'string' && fieldInfo.resolveResource) {
           // a resource reference
