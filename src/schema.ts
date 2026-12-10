@@ -422,10 +422,11 @@ const getInnerGqlType = (gqlType: any): any => {
   return gqlType;
 };
 
+export const IS_DEFAULT_RESOLVER = Symbol('IS_DEFAULT_RESOLVER');
+
 // default resolver
-export const defaultResolver =
-  (app: express.Express, bundleSha: string) =>
-  (root: any, args: any, context: any, info: any) => {
+export const defaultResolver = (app: express.Express, bundleSha: string) => {
+  const resolver = (root: any, args: any, context: any, info: any) => {
     const resolved = resolveValue(app, bundleSha, root, context, info);
     if (Object.keys(args).length !== 0) {
       const filterSpecs = getFilters(
@@ -449,6 +450,9 @@ export const defaultResolver =
     }
     return resolved;
   };
+  (resolver as any)[IS_DEFAULT_RESOLVER] = true;
+  return resolver;
+};
 
 // ------------------ START SCHEMA ------------------
 
