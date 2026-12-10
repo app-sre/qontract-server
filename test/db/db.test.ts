@@ -99,3 +99,19 @@ describe('bundleFromDisk default path', () => {
     }
   });
 });
+
+describe('resolveRef', () => {
+  it('resolves datafile refs, caches results, and returns null when missing', async () => {
+    const bundle = await db.bundleFromDisk('test/server.data.json');
+    const org = db.resolveRef(bundle, { $ref: '/quay-org-A.yml' });
+    org.name.should.equal('quay-org-A');
+    bundle.refCache.get('/quay-org-A.yml').should.equal(org);
+
+    // Subsequent lookup returns the cached datafile
+    db.resolveRef(bundle, { $ref: '/quay-org-A.yml' }).should.equal(org);
+
+    chai
+      .expect(db.resolveRef(bundle, { $ref: '/does-not-exist.yml' }))
+      .to.equal(null);
+  });
+});
