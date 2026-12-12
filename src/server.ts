@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { ApolloServer } from '@apollo/server';
+import { ApolloServer, HeaderMap } from '@apollo/server';
 import { expressMiddleware } from '@as-integrations/express5';
 import { ApolloServerPluginCacheControlDisabled } from '@apollo/server/plugin/disabled';
 import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
@@ -7,6 +7,7 @@ import express = require('express');
 
 import promClient = require('prom-client');
 import * as db from './db';
+import { createCompiledExecutor } from './executor';
 import * as metrics from './metrics';
 import { generateAppSchema } from './schema';
 import { logger } from './logger';
@@ -71,6 +72,10 @@ const buildApolloServer = async (
   bundleSha: string,
 ): Promise<ApolloServer<IContext>> => {
   const schema = generateAppSchema(app, bundleSha);
+  const executeCompiled = createCompiledExecutor(
+    schema,
+    app.get('bundles')[bundleSha],
+  );
   const allowedOperations = metrics.graphqlOperationAllowlist();
   const server = new ApolloServer<IContext>({
     schema,
@@ -85,6 +90,7 @@ const buildApolloServer = async (
         async requestDidStart() {
           const endOperation = metrics.graphqlOperationDuration.startTimer();
           let labels = { operation: 'invalid', root_field: 'none' };
+          let usedCompiledExecutor = false;
           return {
             async didResolveOperation({ document, operation }) {
               if (operation) {
@@ -94,6 +100,35 @@ const buildApolloServer = async (
                   allowedOperations,
                 );
               }
+            },
+            async responseForOperation({
+              document,
+              operation,
+              request,
+              contextValue,
+            }) {
+              if (!operation) return null;
+              const startNs = process.hrtime.bigint();
+              const compiled = executeCompiled(
+                document,
+                operation,
+                request.variables,
+              );
+              if (compiled === null) {
+                return null;
+              }
+              const elapsedSeconds =
+                Number(process.hrtime.bigint() - startNs) / 1e9;
+              metrics.graphqlExecutionDuration.observe(labels, elapsedSeconds);
+              usedCompiledExecutor = true;
+              contextValue.schemas = compiled.schemas;
+              return {
+                http: { headers: new HeaderMap() },
+                body: {
+                  kind: 'single',
+                  singleResult: { data: compiled.data },
+                },
+              };
             },
             async executionDidStart({ operation }) {
               if (!operation) return;
@@ -116,10 +151,12 @@ const buildApolloServer = async (
                         operation: labels.operation,
                       });
                     try {
-                      response.body.singleResult.data =
-                        excludeEmptyObjectInArray(
-                          response.body.singleResult.data,
-                        );
+                      if (!usedCompiledExecutor) {
+                        response.body.singleResult.data =
+                          excludeEmptyObjectInArray(
+                            response.body.singleResult.data,
+                          );
+                      }
                     } finally {
                       endPostprocess();
                     }
