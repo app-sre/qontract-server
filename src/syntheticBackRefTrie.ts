@@ -1,52 +1,78 @@
 import { Datafile, GraphQLSchemaType } from './types';
 
+const EMPTY_DATAFILES: Datafile[] = Object.freeze([]) as Datafile[];
+
 class TrieNode {
   public readonly value: Map<string, Set<Datafile>>;
 
   public readonly children: Map<string, TrieNode>;
+
+  private arrayCache?: Map<string, Datafile[]>;
 
   constructor() {
     this.value = new Map();
     this.children = new Map();
   }
 
-  insert(keys: string[], data: any, value: Datafile) {
+  insertAt(keys: string[], index: number, data: any, value: Datafile) {
+    if (data == null) {
+      return;
+    }
+
     if (Array.isArray(data)) {
-      for (const d of data) {
-        this.insert(keys, d, value);
+      for (let i = 0; i < data.length; i++) {
+        this.insertAt(keys, index, data[i], value);
       }
       return;
     }
 
-    if (keys.length === 0) {
-      if (typeof data !== 'string') {
+    if (typeof data !== 'object') {
+      return;
+    }
+
+    if (index === keys.length) {
+      const ref = data.$ref;
+      if (typeof ref !== 'string') {
         return;
       }
-      const values = this.value.get(data);
+      let values = this.value.get(ref);
       if (values === undefined) {
-        this.value.set(data, new Set([value]));
+        values = new Set([value]);
+        this.value.set(ref, values);
       } else {
         values.add(value);
       }
+      this.arrayCache = undefined;
       return;
     }
 
-    const [head, ...rest] = keys;
+    const head = keys[index];
     if (!(head in data)) {
       return;
     }
     const attrVal = data[head];
     const node = this.children.get(head);
     if (node !== undefined) {
-      node.insert(rest, attrVal, value);
+      node.insertAt(keys, index + 1, attrVal, value);
       return;
     }
 
     const newNode = new TrieNode();
-    newNode.insert(rest, attrVal, value);
+    newNode.insertAt(keys, index + 1, attrVal, value);
     if (newNode.children.size > 0 || newNode.value.size > 0) {
       this.children.set(head, newNode);
     }
+  }
+
+  getValueArrays(): Map<string, Datafile[]> {
+    if (this.arrayCache === undefined) {
+      const cache = new Map<string, Datafile[]>();
+      this.value.forEach((set, path) => {
+        cache.set(path, Array.from(set));
+      });
+      this.arrayCache = cache;
+    }
+    return this.arrayCache;
   }
 }
 
@@ -58,15 +84,26 @@ export class SyntheticBackRefTrie {
   }
 
   insert(schema: string, attrs: string[], data: Datafile) {
-    const keys = [schema, ...attrs, '$ref'];
-    this.root.insert(keys, { [schema]: data }, data);
+    let schemaNode = this.root.children.get(schema);
+    if (schemaNode === undefined) {
+      schemaNode = new TrieNode();
+      schemaNode.insertAt(attrs, 0, data, data);
+      if (schemaNode.children.size > 0 || schemaNode.value.size > 0) {
+        this.root.children.set(schema, schemaNode);
+      }
+      return;
+    }
+    schemaNode.insertAt(attrs, 0, data, data);
   }
 
-  private find(keys: string[]): TrieNode | undefined {
-    let node = this.root;
+  private find(schema: string, attrs: string[]): TrieNode | undefined {
+    let node = this.root.children.get(schema);
+    if (node === undefined) {
+      return undefined;
+    }
 
-    for (const key of keys) {
-      node = node.children.get(key);
+    for (let i = 0; i < attrs.length; i++) {
+      node = node.children.get(attrs[i]);
       if (node === undefined) {
         return undefined;
       }
@@ -74,14 +111,20 @@ export class SyntheticBackRefTrie {
     return node;
   }
 
+  getLookupMap(
+    schema: string,
+    attrs: string[],
+  ): Map<string, Datafile[]> | undefined {
+    const node = this.find(schema, attrs);
+    return node === undefined ? undefined : node.getValueArrays();
+  }
+
   getDatafiles(schema: string, attrs: string[], path: string): Datafile[] {
-    const keys = [schema, ...attrs, '$ref'];
-    const node = this.find(keys);
-    if (node === undefined) {
-      return [];
+    const lookupMap = this.getLookupMap(schema, attrs);
+    if (lookupMap === undefined) {
+      return EMPTY_DATAFILES;
     }
-    const datafiles = node.value.get(path);
-    return datafiles === undefined ? [] : Array.from(datafiles);
+    return lookupMap.get(path) ?? EMPTY_DATAFILES;
   }
 }
 
@@ -117,11 +160,17 @@ export const buildSyntheticBackRefTrie = (
   const syntheticFieldSubAttrsBySchema =
     getSyntheticFieldSubAttrsBySchema(schema);
   syntheticFieldSubAttrsBySchema.forEach((subAttrs: Set<string>, s: string) => {
-    (datafilesBySchema.get(s) || []).forEach((df: Datafile) => {
-      subAttrs.forEach((subAttr: string) => {
-        syntheticBackRefTrie.insert(s, subAttr.split('.'), df);
-      });
-    });
+    const datafiles = datafilesBySchema.get(s);
+    if (!datafiles || datafiles.length === 0) {
+      return;
+    }
+    const splitSubAttrs = Array.from(subAttrs, (subAttr) => subAttr.split('.'));
+    for (let i = 0; i < datafiles.length; i++) {
+      const df = datafiles[i];
+      for (let j = 0; j < splitSubAttrs.length; j++) {
+        syntheticBackRefTrie.insert(s, splitSubAttrs[j], df);
+      }
+    }
   });
   return syntheticBackRefTrie;
 };

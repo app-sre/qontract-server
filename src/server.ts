@@ -11,8 +11,6 @@ import * as metrics from './metrics';
 import { generateAppSchema } from './schema';
 import { logger } from './logger';
 
-import microdiff from 'microdiff';
-
 // sha expiration time (in ms). Defaults to 20m.
 const BUNDLE_SHA_TTL = Number(process.env.BUNDLE_SHA_TTL) || 20 * 60 * 1000;
 
@@ -27,6 +25,51 @@ interface IContext {
 interface ICacheInfo {
   expiration: number;
 }
+
+const deepEqual = (a: unknown, b: unknown): boolean => {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== 'object' ||
+    typeof b !== 'object'
+  ) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (Array.isArray(b)) {
+    return false;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    if (
+      !Object.prototype.hasOwnProperty.call(objB, key) ||
+      !deepEqual(objA[key], objB[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
 
 const isEmptyObject = (obj: any): boolean => {
   if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) {
@@ -157,6 +200,7 @@ const registerApolloServer = (
   const expiration = Date.now() + BUNDLE_SHA_TTL;
 
   app.get('shaRouters').set(bundleSha, middleware);
+  app.get('shaServers').set(bundleSha, server);
 
   // add to the cache
 
@@ -181,8 +225,15 @@ const removeExpiredBundles = (app: express.Express) => {
 
       delete app.get('bundles')[sha];
 
-      // remove from shaRouters map
+      // remove from shaRouters map and stop expired ApolloServer
       app.get('shaRouters').delete(sha);
+      const expiredServer = app.get('shaServers').get(sha);
+      if (expiredServer) {
+        app.get('shaServers').delete(sha);
+        void expiredServer.stop().catch((err: unknown) => {
+          logger.error('error stopping expired ApolloServer %s: %s', sha, err);
+        });
+      }
 
       // remove from bundleCache
       delete app.get('bundleCache')[sha];
@@ -216,6 +267,9 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
 
   // Per-SHA router map: sha -> Apollo expressMiddleware
   app.set('shaRouters', new Map<string, express.Router>());
+
+  // Per-SHA ApolloServer map so expired servers can be stopped cleanly
+  app.set('shaServers', new Map<string, ApolloServer<IContext>>());
 
   // Middleware for prom metrics
   app.use(metrics.metricsMiddleware);
@@ -415,54 +469,76 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
         return;
       }
 
-      const dataDiffs = microdiff(
-        Object.fromEntries(baseBundle.datafiles),
-        Object.fromEntries(headBundle.datafiles),
-        { cyclesFix: false },
-      );
-      const resourceDiffs = microdiff(
-        Object.fromEntries(
-          Array.from(baseBundle.resourcefiles, ([path, resource]) => [
-            path,
-            resource.sha256sum,
-          ]),
-        ),
-        Object.fromEntries(
-          Array.from(headBundle.resourcefiles, ([path, resource]) => [
-            path,
-            resource.sha256sum,
-          ]),
-        ),
-        { cyclesFix: false },
-      );
-
       const changes: any = {
         datafiles: {},
         resources: {},
       };
 
-      resourceDiffs.forEach((diff) => {
-        const path = String(diff.path[0]);
-        const oldRes = baseBundle.resourcefiles.get(path);
-        const newRes = headBundle.resourcefiles.get(path);
-        changes.resources[path] = {
-          resourcepath: path,
-          old: oldRes,
-          new: newRes,
-        };
-      });
+      if (baseSha === headSha) {
+        res.send(changes);
+        return;
+      }
 
-      dataDiffs.forEach((diff) => {
-        const path = String(diff.path[0]);
-        const oldRes = baseBundle.datafiles.get(path);
+      for (const [path, oldRes] of baseBundle.resourcefiles) {
+        const newRes = headBundle.resourcefiles.get(path);
+        if (newRes === undefined || oldRes.sha256sum !== newRes.sha256sum) {
+          changes.resources[path] = {
+            resourcepath: path,
+            old: oldRes,
+            new: newRes,
+          };
+        }
+      }
+      for (const [path, newRes] of headBundle.resourcefiles) {
+        if (!baseBundle.resourcefiles.has(path)) {
+          changes.resources[path] = {
+            resourcepath: path,
+            old: undefined,
+            new: newRes,
+          };
+        }
+      }
+
+      for (const [path, oldRes] of baseBundle.datafiles) {
         const newRes = headBundle.datafiles.get(path);
-        changes.datafiles[path] = {
-          datafilepath: path,
-          datafileschema: (newRes !== undefined ? newRes : oldRes).$schema,
-          old: oldRes,
-          new: newRes,
-        };
-      });
+        if (newRes === undefined) {
+          changes.datafiles[path] = {
+            datafilepath: path,
+            datafileschema: oldRes.$schema,
+            old: oldRes,
+            new: undefined,
+          };
+        } else if (
+          typeof oldRes.$file_sha256sum === 'string' &&
+          typeof newRes.$file_sha256sum === 'string'
+        ) {
+          if (oldRes.$file_sha256sum !== newRes.$file_sha256sum) {
+            changes.datafiles[path] = {
+              datafilepath: path,
+              datafileschema: newRes.$schema,
+              old: oldRes,
+              new: newRes,
+            };
+          }
+        } else if (!deepEqual(oldRes, newRes)) {
+          changes.datafiles[path] = {
+            datafilepath: path,
+            datafileschema: newRes.$schema,
+            old: oldRes,
+            new: newRes,
+          };
+        }
+      }
+      for (const [path, newRes] of headBundle.datafiles) {
+        if (!baseBundle.datafiles.has(path)) {
+          changes.datafiles[path] = {
+            datafilepath: path,
+            datafileschema: newRes.$schema,
+            old: undefined,
+            new: newRes,
+          };
+        }
+      }
 
       res.send(changes);
     },

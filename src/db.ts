@@ -1,5 +1,4 @@
 import * as fs from 'fs';
-import * as util from 'util';
 import { createHash } from 'crypto';
 
 import {
@@ -37,16 +36,10 @@ export type Bundle = {
   fileHash: string;
   gitCommit: string;
   gitCommitTimestamp: string;
+  refCache: Map<string, any>;
   resourcefiles: Map<string, Resourcefile>;
   schema: GraphQLSchemaType | any[];
   syntheticBackRefTrie: SyntheticBackRefTrie;
-};
-
-const getRefPath = (ref: string): string => /^[^$]*/.exec(ref)[0];
-
-const getRefExpr = (ref: string): string => {
-  const m = /[$#].*/.exec(ref);
-  return m ? m[0] : '';
 };
 
 export type Referencing = {
@@ -54,8 +47,14 @@ export type Referencing = {
 };
 
 export const resolveRef = (bundle: Bundle, itemRef: Referencing): any => {
-  const path = getRefPath(itemRef.$ref);
-  const expr = getRefExpr(itemRef.$ref);
+  const ref = itemRef.$ref;
+  const cached = bundle.refCache?.get(ref);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const dollarIdx = ref.indexOf('$');
+  const path = dollarIdx === -1 ? ref : ref.slice(0, dollarIdx);
 
   const datafile = bundle.datafiles.get(path);
   if (typeof datafile === 'undefined') {
@@ -63,6 +62,18 @@ export const resolveRef = (bundle: Bundle, itemRef: Referencing): any => {
     return null;
   }
 
+  let exprIdx = dollarIdx;
+  const hashIdx = ref.indexOf('#');
+  if (hashIdx !== -1 && (exprIdx === -1 || hashIdx < exprIdx)) {
+    exprIdx = hashIdx;
+  }
+
+  if (exprIdx === -1) {
+    bundle.refCache?.set(ref, datafile);
+    return datafile;
+  }
+
+  const expr = ref.slice(exprIdx);
   const resolvedData = jsonpointer.get(datafile, expr);
   if (typeof resolvedData === 'undefined') {
     logger.error(
@@ -73,66 +84,72 @@ export const resolveRef = (bundle: Bundle, itemRef: Referencing): any => {
     return null;
   }
 
+  bundle.refCache?.set(ref, resolvedData);
   return resolvedData;
 };
 
 const validateObject = (
   path: string,
-  data: object,
+  data: Record<string, unknown>,
   requiredFields: string[],
 ): void => {
   if (typeof path !== 'string') {
     throw new Error('Expecting string for path');
   }
-  if (typeof data !== 'object') {
+  if (data === null || typeof data !== 'object') {
     throw new Error('Expecting object for data');
   }
 
-  const fields = new Set(Object.keys(data));
-  if (fields.size === 0) {
+  let hasAnyKey = false;
+  for (const key in data) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) {
+      hasAnyKey = true;
+      break;
+    }
+  }
+  if (!hasAnyKey) {
     throw new Error('Expected keys in data');
   }
 
-  requiredFields.forEach((field) => {
-    if (!fields.has(field)) {
+  for (let i = 0; i < requiredFields.length; i++) {
+    const field = requiredFields[i];
+    if (!Object.prototype.hasOwnProperty.call(data, field)) {
       throw new Error(`Expecting ${field} in data`);
     }
-  });
+  }
 };
 
-const parseDatafiles = (jsonData: object): Map<string, Datafile> => {
-  const entries: [string, Datafile][] = Object.entries(jsonData).map(
-    ([path, data]: [string, Datafile]) => {
+const parseDatafiles = (
+  jsonData: Record<string, Datafile>,
+): Map<string, Datafile> => {
+  const datafiles = new Map<string, Datafile>();
+  for (const path in jsonData) {
+    if (Object.prototype.hasOwnProperty.call(jsonData, path)) {
+      const data = jsonData[path];
       validateObject(path, data, ['$schema']);
-      return [
-        path,
-        {
-          ...data,
-          path,
-        },
-      ];
-    },
-  );
-  return new Map(entries);
+      data.path = path;
+      datafiles.set(path, data);
+    }
+  }
+  return datafiles;
 };
 
-const hashDatafile = (contents: string) =>
+const hashDatafile = (contents: string | Buffer) =>
   createHash('sha256').update(contents).digest('hex');
 
-const parseResourcefiles = (jsonData: object): Map<string, Resourcefile> => {
-  const entries: [string, Resourcefile][] = Object.entries(jsonData).map(
-    ([path, data]: [string, Resourcefile]) => {
+const parseResourcefiles = (
+  jsonData: Record<string, Resourcefile>,
+): Map<string, Resourcefile> => {
+  const resourcefiles = new Map<string, Resourcefile>();
+  for (const path in jsonData) {
+    if (Object.prototype.hasOwnProperty.call(jsonData, path)) {
+      const data = jsonData[path];
       validateObject(path, data, ['path', 'content', 'sha256sum']);
-      return [
-        path,
-        {
-          ...data,
-          path,
-        },
-      ];
-    },
-  );
-  return new Map(entries);
+      data.path = path;
+      resourcefiles.set(path, data);
+    }
+  }
+  return resourcefiles;
 };
 
 const buildDatafilesBySchema = (
@@ -151,7 +168,7 @@ const buildDatafilesBySchema = (
   return datafilesBySchema;
 };
 
-const parseBundle = (contents: string): Bundle => {
+const parseBundle = (contents: string, rawBytes?: Buffer): Bundle => {
   const parsedContents = JSON.parse(contents);
   const datafiles = parseDatafiles(parsedContents.data);
   const datafilesBySchema = buildDatafilesBySchema(datafiles);
@@ -165,7 +182,8 @@ const parseBundle = (contents: string): Bundle => {
     datafilesBySchema,
     schema,
     syntheticBackRefTrie,
-    fileHash: hashDatafile(contents),
+    refCache: new Map<string, any>(),
+    fileHash: hashDatafile(rawBytes ?? contents),
     gitCommit: parsedContents.git_commit,
     gitCommitTimestamp: parsedContents.git_commit_timestamp,
     resourcefiles: parseResourcefiles(parsedContents.resources),
@@ -212,9 +230,8 @@ const bundleFromS3 = async (
 };
 
 const readBundle = async (path: string): Promise<Bundle> => {
-  const readFile = util.promisify(fs.readFile);
-  const contents = String(await readFile(path));
-  return parseBundle(contents);
+  const rawBytes = await fs.promises.readFile(path);
+  return parseBundle(rawBytes.toString('utf-8'), rawBytes);
 };
 
 const isRetryableBundleError = (error: unknown): boolean =>
@@ -276,6 +293,7 @@ export const bundleFromEnvironment = async () => {
     default:
       return {
         datafiles: new Map<string, Datafile>(),
+        refCache: new Map<string, any>(),
         resourcefiles: new Map<string, Resourcefile>(),
         schema: {},
         fileHash: '',
