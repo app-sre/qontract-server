@@ -344,4 +344,22 @@ describe('pathobject', async () => {
     resp.body.errors.length.should.equal(1);
     resp.body.errors[0].extensions.code.should.equal('BAD_FILTER_FIELD');
   });
+
+  it('filter object - invalid nested filter fails eagerly even when no rows match earlier predicates', async () => {
+    const query = `
+      {
+        test: resources_v1(name: "does-not-exist", filter: {reference: {filter: {unknown_field: "x"}}}) {
+          name
+        }
+      }
+      `;
+    const resp = await chai
+      .request(srv)
+      .post('/graphql')
+      .set('content-type', 'application/json')
+      .send({ query });
+    resp.should.have.status(200);
+    resp.body.errors.length.should.equal(1);
+    resp.body.errors[0].extensions.code.should.equal('BAD_FILTER_FIELD');
+  });
 });

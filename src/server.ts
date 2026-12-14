@@ -69,6 +69,11 @@ export function excludeEmptyObjectInArray(data: any): any {
 // In-place variant for freshly-allocated GraphQL response trees produced by
 // Apollo execution. Avoids cloning every object and array in large responses
 // while producing the exact same result as excludeEmptyObjectInArray.
+//
+// Invariant: safe only because GraphQL execution allocates fresh object/list
+// containers at every level and the only custom scalar (`JSON`) serializes to
+// a string, so bundle-resident objects/arrays never appear in `data`. Any
+// custom executor that feeds into this helper must preserve that invariant.
 const stripEmptyObjectsInArrayInPlace = (data: any): any => {
   if (data === null || typeof data !== 'object') {
     return data;
