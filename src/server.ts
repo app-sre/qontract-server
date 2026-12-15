@@ -20,7 +20,6 @@ const BUNDLE_SHA_TTL = Number(process.env.BUNDLE_SHA_TTL) || 20 * 60 * 1000;
 const GRAPHQL_SHA_PATH = /^\/graphqlsha\/([^/]+)/;
 
 interface IContext {
-  schemas: string[];
   schemaSet: Set<string>;
 }
 
@@ -65,48 +64,6 @@ export function excludeEmptyObjectInArray(data: any): any {
   }
   return result;
 }
-
-// In-place variant for freshly-allocated GraphQL response trees produced by
-// Apollo execution. Avoids cloning every object and array in large responses
-// while producing the exact same result as excludeEmptyObjectInArray.
-//
-// Invariant: safe only because GraphQL execution allocates fresh object/list
-// containers at every level and the only custom scalar (`JSON`) serializes to
-// a string, so bundle-resident objects/arrays never appear in `data`. Any
-// custom executor that feeds into this helper must preserve that invariant.
-const stripEmptyObjectsInArrayInPlace = (data: any): any => {
-  if (data === null || typeof data !== 'object') {
-    return data;
-  }
-  if (Array.isArray(data)) {
-    let write = 0;
-    for (let i = 0; i < data.length; i++) {
-      const item = data[i];
-      if (!isEmptyObject(item)) {
-        if (item !== null && typeof item === 'object') {
-          stripEmptyObjectsInArrayInPlace(item);
-        }
-        if (write !== i) {
-          data[write] = item;
-        }
-        write++;
-      }
-    }
-    if (write !== data.length) {
-      data.length = write;
-    }
-    return data;
-  }
-  for (const key in data) {
-    if (Object.prototype.hasOwnProperty.call(data, key)) {
-      const val = data[key];
-      if (val !== null && typeof val === 'object') {
-        stripEmptyObjectsInArrayInPlace(val);
-      }
-    }
-  }
-  return data;
-};
 
 // builds and starts the ApolloServer for the specific bundleSha
 const buildApolloServer = async (
@@ -159,20 +116,17 @@ const buildApolloServer = async (
                         operation: labels.operation,
                       });
                     try {
-                      stripEmptyObjectsInArrayInPlace(
-                        response.body.singleResult.data,
-                      );
+                      response.body.singleResult.data =
+                        excludeEmptyObjectInArray(
+                          response.body.singleResult.data,
+                        );
                     } finally {
                       endPostprocess();
                     }
                   }
-                  const schemas =
-                    contextValue.schemaSet.size > 0
-                      ? Array.from(contextValue.schemaSet)
-                      : contextValue.schemas;
                   response.body.singleResult.extensions = {
                     ...response.body.singleResult.extensions,
-                    schemas,
+                    schemas: Array.from(contextValue.schemaSet),
                   };
                 }
                 outcome = requestContext.errors?.length ? 'error' : 'success';
@@ -199,7 +153,6 @@ const registerApolloServer = (
 ) => {
   const middleware = expressMiddleware(server, {
     context: async (): Promise<IContext> => ({
-      schemas: [],
       schemaSet: new Set<string>(),
     }),
   });
@@ -247,11 +200,6 @@ const removeExpiredBundles = (app: express.Express) => {
 
       // remove from objectInterfaces
       delete app.get('objectInterfaces')[sha];
-
-      // remove from gqlTypeConfs
-      if (app.get('gqlTypeConfs')) {
-        delete app.get('gqlTypeConfs')[sha];
-      }
     }
   }
 };

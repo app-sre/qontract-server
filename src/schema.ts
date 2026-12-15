@@ -17,25 +17,12 @@ import {
 import * as db from './db';
 import { Datafile } from './types';
 
-const isRef = (obj: unknown): boolean => {
-  if (
-    obj === null ||
-    typeof obj !== 'object' ||
-    !Object.prototype.hasOwnProperty.call(obj, '$ref') ||
-    Object.getPrototypeOf(obj) !== Object.prototype
-  ) {
-    return false;
-  }
-  let count = 0;
-  for (const key in obj as Record<string, unknown>) {
-    if (Object.prototype.hasOwnProperty.call(obj, key)) {
-      if (++count > 1) {
-        return false;
-      }
-    }
-  }
-  return count === 1;
-};
+const isRef = (obj: unknown): boolean =>
+  obj !== null &&
+  typeof obj === 'object' &&
+  Object.getPrototypeOf(obj) === Object.prototype &&
+  Object.keys(obj).length === 1 &&
+  Object.prototype.hasOwnProperty.call(obj, '$ref');
 
 // object types helpers
 const addObjectType = (
@@ -60,14 +47,11 @@ const getInterfaceType = (
 ) => app.get('objectInterfaces')[bundleSha][name];
 
 const getGqlType = (app: express.Express, bundleSha: string, name: string) => {
-  const confsByName: Map<string, any> | undefined =
-    app.get('gqlTypeConfs')?.[bundleSha];
-  if (confsByName !== undefined) {
-    return confsByName.get(name);
+  const bundle = app.get('bundles')[bundleSha];
+  if (bundle.gqlTypeConfs !== undefined) {
+    return bundle.gqlTypeConfs.get(name);
   }
-  return app
-    .get('bundles')
-    [bundleSha].schema.confs.find((t: any) => t.name === name);
+  return bundle.schema.confs.find((t: any) => t.name === name);
 };
 
 const jsonType = new GraphQLScalarType({
@@ -142,7 +126,8 @@ const containsPredicate = (
 const isNonEmptyArray = (obj: any) => Array.isArray(obj) && obj.length > 0;
 
 const resolveValue = (
-  bundle: db.Bundle,
+  app: express.Express,
+  bundleSha: string,
   root: any,
   context: any,
   info: any,
@@ -151,15 +136,11 @@ const resolveValue = (
     return null;
   }
   // add root.$schema to the schemas extensions
-  if (root.$schema) {
+  if (typeof root.$schema !== 'undefined' && root.$schema) {
     if (context.schemaSet !== undefined) {
       context.schemaSet.add(root.$schema);
-    } else if ('schemas' in context) {
-      if (!context.schemas.includes(root.$schema)) {
-        context.schemas.push(root.$schema);
-      }
     } else {
-      context.schemas = [root.$schema];
+      context.schemaSet = new Set([root.$schema]);
     }
   }
 
@@ -167,28 +148,21 @@ const resolveValue = (
 
   const val = root[info.fieldName];
 
-  // if the item is undefined, return null
+  // if the item is null, return as is
   if (typeof val === 'undefined') {
     return null;
-  }
-
-  if (val === null || typeof val !== 'object') {
-    return val;
   }
 
   if (isNonEmptyArray(val)) {
     // if there are elements that aren't references (or null) return the
     // array as is
-    for (let i = 0; i < val.length; i++) {
-      const x = val[i];
-      if (x !== null && !isRef(x)) {
-        return val;
-      }
+    if (!val.every((x: unknown) => x === null || isRef(x))) {
+      return val;
     }
 
     // resolve all the reference elements of the array, keeping nulls
     let arrayResolve = val.map((x: db.Referencing | null) =>
-      x === null ? null : db.resolveRef(bundle, x),
+      x === null ? null : db.resolveRef(app.get('bundles')[bundleSha], x),
     );
 
     // `info.returnType` has information about what the GraphQL schema expects
@@ -201,7 +175,7 @@ const resolveValue = (
     return arrayResolve;
   }
 
-  if (isRef(val)) return db.resolveRef(bundle, val);
+  if (isRef(val)) return db.resolveRef(app.get('bundles')[bundleSha], val);
   return val;
 };
 
@@ -247,10 +221,9 @@ const buildConditionsObjectPredicate = (
     }
     const filterSpecs = getFilters(app, bundleSha, fieldGqlType.name);
     const nestedPredicate = filterSpecs.filter.predicateBuilder(value.filter);
-    const bundle = app.get('bundles')[bundleSha];
     const fieldInfo = { fieldName: field };
     singlePredicate = (source: any) => {
-      const fieldValue = resolveValue(bundle, source, {}, fieldInfo);
+      const fieldValue = resolveValue(app, bundleSha, source, {}, fieldInfo);
       if (fieldValue == null) return false;
       return nestedPredicate(fieldValue);
     };
@@ -421,9 +394,6 @@ const resolveDatafileSchemaField = (
   if (!datafiles) return [];
 
   const filterArgs = Object.entries(args).filter(([_, value]) => value != null);
-  if (filterArgs.length === 0) {
-    return datafiles;
-  }
 
   const predicates = filterArgs.map(([key, value]) =>
     searchableFields[key].predicateBuilder(value),
@@ -441,18 +411,11 @@ const getInnerGqlType = (gqlType: any): any => {
 };
 
 // default resolver
-export const defaultResolver = (app: express.Express, bundleSha: string) => {
-  const bundle: db.Bundle = app.get('bundles')[bundleSha];
-  return (root: any, args: any, context: any, info: any) => {
-    const resolved = resolveValue(bundle, root, context, info);
-    let hasArgs = false;
-    for (const key in args) {
-      if (Object.prototype.hasOwnProperty.call(args, key)) {
-        hasArgs = true;
-        break;
-      }
-    }
-    if (hasArgs) {
+export const defaultResolver =
+  (app: express.Express, bundleSha: string) =>
+  (root: any, args: any, context: any, info: any) => {
+    const resolved = resolveValue(app, bundleSha, root, context, info);
+    if (Object.keys(args).length !== 0) {
       const filterSpecs = getFilters(
         app,
         bundleSha,
@@ -474,7 +437,6 @@ export const defaultResolver = (app: express.Express, bundleSha: string) => {
     }
     return resolved;
   };
-};
 
 // ------------------ START SCHEMA ------------------
 
@@ -487,9 +449,6 @@ const createSchemaType = (
 
   // name
   objTypeConf.name = conf.name;
-
-  const bundle = app.get('bundles')[bundleSha];
-  const sharedDefaultResolver = defaultResolver(app, bundleSha);
 
   // fields
   objTypeConf.fields = () =>
@@ -561,7 +520,7 @@ const createSchemaType = (
 
         fieldDef.resolve = (root: any, args: any) =>
           resolveDatafileSchemaField(
-            bundle,
+            app.get('bundles')[bundleSha],
             fieldInfo.datafileSchema,
             filterSpecs,
             args,
@@ -570,7 +529,7 @@ const createSchemaType = (
         // synthetic
         fieldDef.resolve = (root: any) =>
           resolveSyntheticField(
-            bundle,
+            app.get('bundles')[bundleSha],
             root.path,
             fieldInfo.synthetic.schema,
             fieldInfo.synthetic.subAttr,
@@ -581,7 +540,9 @@ const createSchemaType = (
           fieldDef.type = getObjectType(app, bundleSha, 'Resource_v1');
           fieldDef.resolve = (root: any) => {
             if (root[fieldInfo.name] !== undefined) {
-              return bundle.resourcefiles.get(root[fieldInfo.name]);
+              return app
+                .get('bundles')
+                [bundleSha].resourcefiles.get(root[fieldInfo.name]);
             }
             return null;
           };
@@ -595,10 +556,14 @@ const createSchemaType = (
           };
           fieldDef.resolve = (root: any, args: any) => {
             if (args.path) {
-              return [bundle.resourcefiles.get(args.path)];
+              return [
+                app.get('bundles')[bundleSha].resourcefiles.get(args.path),
+              ];
             }
 
-            let results = Array.from(bundle.resourcefiles.values());
+            let results = Array.from(
+              app.get('bundles')[bundleSha].resourcefiles.values(),
+            );
 
             if (args.schema) {
               results = results.filter((r: any) => r.$schema === args.schema);
@@ -611,7 +576,7 @@ const createSchemaType = (
 
       // fields without a custom resolver get the default resolver
       if (!fieldDef.resolve) {
-        fieldDef.resolve = sharedDefaultResolver;
+        fieldDef.resolve = defaultResolver(app, bundleSha);
       }
 
       // return
@@ -727,15 +692,6 @@ export const generateAppSchema = (
   if (typeof app.get('searchableFields') === 'undefined') {
     app.set('searchableFields', {});
   }
-
-  if (typeof app.get('gqlTypeConfs') === 'undefined') {
-    app.set('gqlTypeConfs', {});
-  }
-  const confsByName = new Map<string, any>();
-  for (const t of schemaData) {
-    confsByName.set(t.name, t);
-  }
-  app.get('gqlTypeConfs')[bundleSha] = confsByName;
 
   // populate searchable fields
   schemaData.map((gqlType: any) =>
