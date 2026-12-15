@@ -46,13 +46,8 @@ const getInterfaceType = (
   name: string,
 ) => app.get('objectInterfaces')[bundleSha][name];
 
-const getGqlType = (app: express.Express, bundleSha: string, name: string) => {
-  const bundle = app.get('bundles')[bundleSha];
-  if (bundle.gqlTypeConfs !== undefined) {
-    return bundle.gqlTypeConfs.get(name);
-  }
-  return bundle.schema.confs.find((t: any) => t.name === name);
-};
+const getGqlType = (app: express.Express, bundleSha: string, name: string) =>
+  app.get('bundles')[bundleSha].gqlTypeConfs.get(name);
 
 const jsonType = new GraphQLScalarType({
   name: 'JSON',
