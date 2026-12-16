@@ -47,7 +47,7 @@ const getInterfaceType = (
 ) => app.get('objectInterfaces')[bundleSha][name];
 
 const getGqlType = (app: express.Express, bundleSha: string, name: string) =>
-  app.get('bundles')[bundleSha].schema.confs.find((t: any) => t.name === name);
+  app.get('bundles')[bundleSha].gqlTypeConfs.get(name);
 
 const jsonType = new GraphQLScalarType({
   name: 'JSON',
@@ -132,12 +132,10 @@ const resolveValue = (
   }
   // add root.$schema to the schemas extensions
   if (typeof root.$schema !== 'undefined' && root.$schema) {
-    if ('schemas' in context) {
-      if (!context.schemas.includes(root.$schema)) {
-        context.schemas.push(root.$schema);
-      }
+    if (context.schemaSet !== undefined) {
+      context.schemaSet.add(root.$schema);
     } else {
-      context.schemas = [root.$schema];
+      context.schemaSet = new Set([root.$schema]);
     }
   }
 
@@ -193,65 +191,51 @@ const isConditionsObject = (conditionsObject: any): boolean => {
   );
 };
 
-const filterPredicate = (
-  field: string,
-  filter: any,
-  fieldGqlType: any,
-  app: express.Express,
-  bundleSha: string,
-  source: any,
-): boolean => {
-  const filterSpecs = getFilters(app, bundleSha, fieldGqlType.name);
-  const fieldValue = resolveValue(
-    app,
-    bundleSha,
-    source,
-    {},
-    { fieldName: field },
-  );
-  if (fieldValue == null) return false;
-  return filterSpecs.filter.predicateBuilder(filter)(fieldValue);
-};
-
-const conditionsObjectPredicate = (
+const buildConditionsObjectPredicate = (
   field: string,
   value: any,
   fieldGqlType: any,
   app: express.Express,
   bundleSha: string,
-  source: any,
-): boolean => {
+): FilterPredicate => {
+  let singlePredicate: FilterPredicate;
   if (Object.prototype.hasOwnProperty.call(value, 'in')) {
-    return containsPredicate(field, new Set(value.in as Array<string>), source);
+    const allowedValues = new Set(value.in as Array<string>);
+    singlePredicate = (source: any) =>
+      containsPredicate(field, allowedValues, source);
+  } else if (Object.prototype.hasOwnProperty.call(value, 'filter')) {
+    if (!fieldGqlType) {
+      throw new GraphQLError(
+        `Field "${field}" does not support nested filtering`,
+        {
+          extensions: {
+            code: 'BAD_FILTER_FIELD',
+          },
+        },
+      );
+    }
+    const filterSpecs = getFilters(app, bundleSha, fieldGqlType.name);
+    const nestedPredicate = filterSpecs.filter.predicateBuilder(value.filter);
+    const fieldInfo = { fieldName: field };
+    singlePredicate = (source: any) => {
+      const fieldValue = resolveValue(app, bundleSha, source, {}, fieldInfo);
+      if (fieldValue == null) return false;
+      return nestedPredicate(fieldValue);
+    };
+  } else if (Object.prototype.hasOwnProperty.call(value, 'ne')) {
+    const neValue = value.ne;
+    singlePredicate = (source: any) =>
+      fieldNotEqualPredicate(field, neValue, source);
+  } else {
+    throw new GraphQLError(`Condition object ${value} unsupported`);
   }
-  if (Object.prototype.hasOwnProperty.call(value, 'filter')) {
-    return filterPredicate(
-      field,
-      value.filter,
-      fieldGqlType,
-      app,
-      bundleSha,
-      source,
-    );
-  }
-  if (Object.prototype.hasOwnProperty.call(value, 'ne')) {
-    return fieldNotEqualPredicate(field, value.ne, source);
-  }
-  throw new GraphQLError(`Condition object ${value} unsupported`);
-};
 
-const conditionsObjectPredicateDeconstructor = (
-  field: string,
-  value: any,
-  fieldGqlType: any,
-  app: express.Express,
-  bundleSha: string,
-  source: any,
-): boolean => {
-  const sources = Array.isArray(source) ? source : [source];
-  return sources.every((e: any) =>
-    conditionsObjectPredicate(field, value, fieldGqlType, app, bundleSha, e),
-  );
+  return (source: any): boolean => {
+    if (Array.isArray(source)) {
+      return source.every(singlePredicate);
+    }
+    return singlePredicate(source);
+  };
 };
 
 const getGraphGQLTypeFields = (
@@ -307,8 +291,7 @@ const filterObjectPredicateBuilder =
           case fieldType.isList && Array.isArray(value):
             return arrayEqPredicate.bind(null, field, value);
           case isConditionsObject(value):
-            return conditionsObjectPredicateDeconstructor.bind(
-              null,
+            return buildConditionsObjectPredicate(
               field,
               value,
               fieldGglType,

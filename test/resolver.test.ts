@@ -59,7 +59,7 @@ describe('default resolver', () => {
         populatedObject: { name: 'nested' },
         referencedObject: { $ref: '/referenced.yml' },
       },
-      contextValue: { schemas: [] },
+      contextValue: { schemaSet: new Set<string>() },
     });
 
     expect(result.errors).to.equal(undefined);
@@ -78,7 +78,7 @@ describe('default resolver', () => {
       schema,
       source: '{ values }',
       rootValue: { values: ['present', null] },
-      contextValue: { schemas: [] },
+      contextValue: { schemaSet: new Set<string>() },
     });
 
     expect(result.errors?.map((error) => error.message)).to.deep.equal([
@@ -92,7 +92,7 @@ describe('default resolver', () => {
       schema,
       source: '{ children { name } }',
       rootValue: { children: [{ $ref: '/referenced.yml' }, null] },
-      contextValue: { schemas: [] },
+      contextValue: { schemaSet: new Set<string>() },
     });
 
     expect(result.errors).to.equal(undefined);

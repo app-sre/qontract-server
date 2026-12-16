@@ -37,6 +37,7 @@ export type Bundle = {
   fileHash: string;
   gitCommit: string;
   gitCommitTimestamp: string;
+  gqlTypeConfs: Map<string, any>;
   resourcefiles: Map<string, Resourcefile>;
   schema: GraphQLSchemaType | any[];
   syntheticBackRefTrie: SyntheticBackRefTrie;
@@ -151,11 +152,19 @@ const buildDatafilesBySchema = (
   return datafilesBySchema;
 };
 
+const buildGqlTypeConfs = (
+  schema: GraphQLSchemaType | any[],
+): Map<string, any> => {
+  const confs = Array.isArray(schema) ? schema : (schema?.confs ?? []);
+  return new Map(confs.map((t: any) => [t.name, t]));
+};
+
 const parseBundle = (contents: string): Bundle => {
   const parsedContents = JSON.parse(contents);
   const datafiles = parseDatafiles(parsedContents.data);
   const datafilesBySchema = buildDatafilesBySchema(datafiles);
   const schema = parsedContents.graphql;
+  const gqlTypeConfs = buildGqlTypeConfs(schema);
   const syntheticBackRefTrie = buildSyntheticBackRefTrie(
     datafilesBySchema,
     schema,
@@ -163,6 +172,7 @@ const parseBundle = (contents: string): Bundle => {
   return {
     datafiles,
     datafilesBySchema,
+    gqlTypeConfs,
     schema,
     syntheticBackRefTrie,
     fileHash: hashDatafile(contents),
@@ -276,6 +286,7 @@ export const bundleFromEnvironment = async () => {
     default:
       return {
         datafiles: new Map<string, Datafile>(),
+        gqlTypeConfs: new Map<string, any>(),
         resourcefiles: new Map<string, Resourcefile>(),
         schema: {},
         fileHash: '',

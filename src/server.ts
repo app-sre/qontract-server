@@ -20,7 +20,7 @@ const BUNDLE_SHA_TTL = Number(process.env.BUNDLE_SHA_TTL) || 20 * 60 * 1000;
 const GRAPHQL_SHA_PATH = /^\/graphqlsha\/([^/]+)/;
 
 interface IContext {
-  schemas: string[];
+  schemaSet: Set<string>;
 }
 
 // Interfaces
@@ -126,7 +126,7 @@ const buildApolloServer = async (
                   }
                   response.body.singleResult.extensions = {
                     ...response.body.singleResult.extensions,
-                    schemas: contextValue.schemas,
+                    schemas: Array.from(contextValue.schemaSet),
                   };
                 }
                 outcome = requestContext.errors?.length ? 'error' : 'success';
@@ -152,7 +152,9 @@ const registerApolloServer = (
   server: ApolloServer<IContext>,
 ) => {
   const middleware = expressMiddleware(server, {
-    context: async (): Promise<IContext> => ({ schemas: [] }),
+    context: async (): Promise<IContext> => ({
+      schemaSet: new Set<string>(),
+    }),
   });
   const expiration = Date.now() + BUNDLE_SHA_TTL;
 
