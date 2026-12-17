@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi9/nodejs-24-minimal:9.9-1797340580@sha256:8225c9b8ffad87d72bd1df3a8a2339a0ad644ef59e1aba6da58a72b2fdf2f72d AS base
+FROM registry.access.redhat.com/ubi9/nodejs-24-minimal:9.9-1797462801@sha256:fb952e8badb640627dea212d2b98a8e6e51ce9ee2e7753f933dc67ef4a1c24c3 AS base
 WORKDIR $HOME
 COPY package.json package-lock.json ./
 
@@ -16,7 +16,7 @@ FROM base AS pre-prod
 RUN npm ci --omit=dev && \
     npm cache clean --force
 
-FROM registry.access.redhat.com/ubi9/nodejs-24-minimal:9.9-1797340580@sha256:8225c9b8ffad87d72bd1df3a8a2339a0ad644ef59e1aba6da58a72b2fdf2f72d AS prod
+FROM registry.access.redhat.com/ubi9/nodejs-24-minimal:9.9-1797462801@sha256:fb952e8badb640627dea212d2b98a8e6e51ce9ee2e7753f933dc67ef4a1c24c3 AS prod
 WORKDIR $HOME
 COPY --from=pre-prod $HOME/node_modules $HOME/node_modules
 COPY --from=dev ${HOME}/dist ./dist
