@@ -59,12 +59,14 @@ The server operates on **bundles** - immutable snapshots of configuration data i
 - Bundles have TTL (default 20m via `BUNDLE_SHA_TTL`)
 - Querying a bundle refreshes its expiration
 - Latest bundle never expires
-- Expired bundles removed on `/reload` by splicing Express router stack (unsafe mechanism, see Limitations in README)
+- Expired bundles are retired on `/reload` via `ApolloLifecycle`: idle expired bundles stop before the new bundle loads, while bundles with in-flight queries finish executing in the background before their Apollo server is stopped and bundle state is removed
 
 **Cache Objects** (stored in Express app state):
 
 - `bundles[sha]`: Bundle instances
-- `bundleCache[sha]`: Expiration time + middleware reference
+- `bundleCache[sha]`: Expiration time metadata
+- `shaRouters`: Map of bundle SHA to Express GraphQL middleware
+- `apolloLifecycle`: Lifecycle owner tracking per-bundle Apollo servers and in-flight requests/reloads
 - `objectTypes[sha]`: GraphQL type objects
 - `objectInterfaces[sha]`: GraphQL interface types
 - `datafileSchemas[sha]`: Mapping of datafile schemas to GraphQL types

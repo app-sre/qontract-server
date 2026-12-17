@@ -210,6 +210,11 @@ const registerApolloServer = (
   app.set('latestBundleSha', bundleSha);
 };
 
+const formatError = (error: unknown): string =>
+  error instanceof Error
+    ? (error.stack ?? error.message)
+    : String(error ?? 'unknown error');
+
 // A started instance must have an owner, including when shutdown refuses registration.
 const buildAndRegisterApolloServer = async (
   app: express.Express,
@@ -224,7 +229,7 @@ const buildAndRegisterApolloServer = async (
       logger.error(
         'failed to stop unregistered Apollo server for bundle %s: %s',
         sha,
-        stopError instanceof Error ? stopError.message : 'unknown error',
+        formatError(stopError),
       );
     });
     throw error;
@@ -232,9 +237,14 @@ const buildAndRegisterApolloServer = async (
 };
 
 // remove expired bundles
-const removeExpiredBundles = (app: express.Express) => {
+const removeExpiredBundles = async (app: express.Express) => {
+  const lifecycle: ApolloLifecycle = app.get('apolloLifecycle');
+  const idleRetirements: Promise<void>[] = [];
   for (const [sha, cacheInfoObj] of Object.entries(app.get('bundleCache'))) {
     if (sha === app.get('latestBundleSha')) {
+      continue;
+    }
+    if (lifecycle.isRetiring(sha)) {
       continue;
     }
 
@@ -242,17 +252,22 @@ const removeExpiredBundles = (app: express.Express) => {
     if (cacheInfo.expiration < Date.now()) {
       logger.info('removing expired bundle: %s', sha);
 
-      // Retirement runs in the background so a long query cannot block reload.
-      const lifecycle: ApolloLifecycle = app.get('apolloLifecycle');
-      void lifecycle.retire(sha).catch((error: unknown) => {
+      // Await idle retirements so heap and cache state clear promptly;
+      // bundles with active queries retire in the background so they never block reload.
+      const hasActive = lifecycle.hasActiveRequests(sha);
+      const retirement = lifecycle.retire(sha).catch((error: unknown) => {
         logger.error(
           'failed to retire Apollo server for bundle %s: %s',
           sha,
-          error instanceof Error ? error.message : 'unknown error',
+          formatError(error),
         );
       });
+      if (!hasActive) {
+        idleRetirements.push(retirement);
+      }
     }
   }
+  await Promise.all(idleRetirements);
 };
 
 // Create application
@@ -315,7 +330,10 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
         const sha = graphqlshaMatch[1];
         res.locals.bundleSha = sha;
         const bundleCache = app.get('bundleCache');
-        if (Object.prototype.hasOwnProperty.call(bundleCache, sha)) {
+        if (
+          Object.prototype.hasOwnProperty.call(bundleCache, sha) &&
+          !lifecycle.isRetiring(sha)
+        ) {
           bundleCache[sha].expiration = Date.now() + BUNDLE_SHA_TTL;
         }
       }
@@ -349,6 +367,10 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
       const bundle = await bp;
       const sha = bundle.fileHash;
       if (app.get('shaRouters').has(sha)) {
+        const bundleCache = app.get('bundleCache');
+        if (Object.prototype.hasOwnProperty.call(bundleCache, sha)) {
+          bundleCache[sha].expiration = Date.now() + BUNDLE_SHA_TTL;
+        }
         app.set('latestBundleSha', sha);
         continue;
       }
@@ -360,7 +382,7 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
     await lifecycle.stopAll().catch((stopError: unknown) => {
       logger.error(
         'failed to stop Apollo servers after startup failure: %s',
-        stopError instanceof Error ? stopError.message : 'unknown error',
+        formatError(stopError),
       );
     });
     throw error;
@@ -381,13 +403,30 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
       // store it in the `bundles` object
       const bundleSha = bundle.fileHash;
 
+      if (lifecycle.isRetiring(bundleSha)) {
+        await lifecycle.whenRetired(bundleSha);
+      }
+
       if (app.get('bundles')[bundleSha]) {
-        logger.info('skipping reload, data already loaded');
+        const bundleCache = app.get('bundleCache');
+        if (Object.prototype.hasOwnProperty.call(bundleCache, bundleSha)) {
+          bundleCache[bundleSha].expiration = Date.now() + BUNDLE_SHA_TTL;
+        }
+        if (app.get('latestBundleSha') !== bundleSha) {
+          app.set('latestBundleSha', bundleSha);
+          metrics.updateResourceMetrics(bundle);
+          logger.info(
+            'switching latest bundle to already loaded sha: %s',
+            bundleSha,
+          );
+        } else {
+          logger.info('skipping reload, data already loaded');
+        }
         res.send();
         return;
       }
 
-      removeExpiredBundles(app);
+      await removeExpiredBundles(app);
 
       app.get('bundles')[bundleSha] = bundle;
       // register a new server exposing this bundle
@@ -627,10 +666,7 @@ export const startHttpServer = (app: express.Express, port = 4000) => {
           logger.info('HTTP and Apollo servers stopped');
         },
         (error: unknown) => {
-          logger.error(
-            'server shutdown failed: %s',
-            error instanceof Error ? error.message : 'unknown error',
-          );
+          logger.error('server shutdown failed: %s', formatError(error));
           process.exit(1);
         },
       );

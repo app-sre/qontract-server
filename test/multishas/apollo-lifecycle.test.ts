@@ -80,20 +80,27 @@ describe('Apollo bundle lifecycle', () => {
   });
 
   it('does not add per-bundle process signal listeners across reloads', async () => {
-    const before = ['SIGINT', 'SIGTERM'].map((signal) =>
-      process.listenerCount(signal),
-    );
-    app = await appFromBundle([
-      bundleFromDisk('test/multishas/multishas1.data.json'),
-    ]);
-    client = chai.request(app).keepOpen();
-    for (const file of ['multishas2.data.json', 'multishas3.data.json']) {
-      process.env.DATAFILES_FILE = `test/multishas/${file}`;
-      expect(await client.post('/reload')).to.have.status(200);
+    const previousNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const before = ['SIGINT', 'SIGTERM'].map((signal) =>
+        process.listenerCount(signal),
+      );
+      app = await appFromBundle([
+        bundleFromDisk('test/multishas/multishas1.data.json'),
+      ]);
+      client = chai.request(app).keepOpen();
+      for (const file of ['multishas2.data.json', 'multishas3.data.json']) {
+        process.env.DATAFILES_FILE = `test/multishas/${file}`;
+        expect(await client.post('/reload')).to.have.status(200);
+      }
+      expect(
+        ['SIGINT', 'SIGTERM'].map((signal) => process.listenerCount(signal)),
+      ).to.deep.equal(before);
+    } finally {
+      if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previousNodeEnv;
     }
-    expect(
-      ['SIGINT', 'SIGTERM'].map((signal) => process.listenerCount(signal)),
-    ).to.deep.equal(before);
   });
 
   it('keeps an expired bundle alive until its active query finishes', async () => {
@@ -269,6 +276,7 @@ describe('Apollo bundle lifecycle', () => {
             ...bundle,
             fileHash: 'invalid-schema',
             schema: [],
+            gqlTypeConfs: new Map(),
           }),
         ]);
       } catch (failure) {
@@ -280,5 +288,151 @@ describe('Apollo bundle lifecycle', () => {
     } finally {
       ApolloServer.prototype.start = originalStart;
     }
+  });
+
+  it('awaits idle expired bundle retirement before reload completes', async () => {
+    const first = await bundleFromDisk('test/multishas/multishas1.data.json');
+    const sha1 = first.fileHash;
+    app = await appFromBundle([
+      Promise.resolve(first),
+      bundleFromDisk('test/multishas/multishas2.data.json'),
+    ]);
+    const originalStop = ApolloServer.prototype.stop;
+    ApolloServer.prototype.stop = async function () {
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      await originalStop.call(this);
+    };
+    try {
+      client = chai.request(app).keepOpen();
+      app.get('bundleCache')[sha1].expiration = 0;
+      process.env.DATAFILES_FILE = 'test/multishas/multishas3.data.json';
+      expect(await client.post('/reload')).to.have.status(200);
+      expect(app.get('bundles')[sha1]).to.equal(undefined);
+      expect(app.get('bundleCache')[sha1]).to.equal(undefined);
+      expect(app.get('shaRouters').has(sha1)).to.equal(false);
+    } finally {
+      ApolloServer.prototype.stop = originalStop;
+    }
+  });
+
+  it('does not refresh TTL for a retiring bundle', async () => {
+    const originalBundle = await bundleFromDisk('test/server.data.json');
+    const sha = originalBundle.fileHash;
+    app = await appFromBundle([
+      Promise.resolve(originalBundle),
+      bundleFromDisk('test/multishas/multishas1.data.json'),
+    ]);
+    const field = app.get('objectTypes')[sha].Query.getFields().roles_v1;
+    const originalResolver = field.resolve;
+    const entered = deferred();
+    const release = deferred();
+    field.resolve = async (...args: any[]) => {
+      entered.resolve();
+      await release.promise;
+      return originalResolver(...args);
+    };
+    client = chai.request(app).keepOpen();
+    const inFlight = client
+      .post(`/graphqlsha/${sha}`)
+      .send({ query: '{ roles_v1 { name } }' })
+      .then((result) => result);
+    try {
+      await entered.promise;
+      app.get('bundleCache')[sha].expiration = 0;
+      process.env.DATAFILES_FILE = 'test/multishas/multishas2.data.json';
+      expect(await client.post('/reload')).to.have.status(200);
+      expect(
+        await client
+          .post(`/graphqlsha/${sha}`)
+          .send({ query: '{ roles_v1 { name } }' }),
+      ).to.have.status(404);
+      expect(app.get('bundleCache')[sha].expiration).to.equal(0);
+    } finally {
+      release.resolve();
+    }
+    expect(await inFlight).to.have.status(200);
+    await waitFor(() => app.get('bundles')[sha] === undefined);
+  });
+
+  it('waits for retirement and reloads when reloading a retiring SHA', async () => {
+    const first = await bundleFromDisk('test/multishas/multishas1.data.json');
+    const sha1 = first.fileHash;
+    app = await appFromBundle([
+      Promise.resolve(first),
+      bundleFromDisk('test/multishas/multishas2.data.json'),
+    ]);
+    const field = app.get('objectTypes')[sha1].Query.getFields().resources_v1;
+    const originalResolver = field.resolve;
+    const entered = deferred();
+    const release = deferred();
+    field.resolve = async (...args: any[]) => {
+      entered.resolve();
+      await release.promise;
+      return originalResolver(...args);
+    };
+    client = chai.request(app).keepOpen();
+    const inFlight = client
+      .post(`/graphqlsha/${sha1}`)
+      .send({ query: '{ resources_v1 { name } }' })
+      .then((result) => result);
+    try {
+      await entered.promise;
+      app.get('bundleCache')[sha1].expiration = 0;
+      process.env.DATAFILES_FILE = 'test/multishas/multishas3.data.json';
+      expect(await client.post('/reload')).to.have.status(200);
+      expect(app.get('apolloLifecycle').isRetiring(sha1)).to.equal(true);
+
+      process.env.DATAFILES_FILE = 'test/multishas/multishas1.data.json';
+      const reloadPromise = client.post('/reload').then((result) => result);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      expect(await reloadPromise).to.have.status(200);
+    } finally {
+      release.resolve();
+    }
+    expect(await inFlight).to.have.status(200);
+    const shaResp = await client.get('/sha256');
+    expect(shaResp).to.have.status(200);
+    expect(shaResp.text).to.equal(sha1);
+    const gqlResp = await client
+      .post('/graphql')
+      .send({ query: '{ resources_v1 { name } }' });
+    expect(gqlResp).to.have.status(200);
+    expect(gqlResp.body.data.resources_v1[0].name).to.equal('sha1');
+  });
+
+  it('promotes an already-loaded historical SHA on reload without restarting Apollo', async () => {
+    const first = await bundleFromDisk('test/multishas/multishas1.data.json');
+    const sha1 = first.fileHash;
+    const originalStart = ApolloServer.prototype.start;
+    let starts = 0;
+    ApolloServer.prototype.start = async function () {
+      starts++;
+      await originalStart.call(this);
+    };
+    try {
+      app = await appFromBundle([Promise.resolve(first)]);
+      client = chai.request(app).keepOpen();
+      process.env.DATAFILES_FILE = 'test/multishas/multishas2.data.json';
+      expect(await client.post('/reload')).to.have.status(200);
+      expect(starts).to.equal(2);
+
+      app.get('bundleCache')[sha1].expiration = 1;
+      process.env.DATAFILES_FILE = 'test/multishas/multishas1.data.json';
+      expect(await client.post('/reload')).to.have.status(200);
+      expect(starts).to.equal(2);
+      expect(app.get('bundleCache')[sha1].expiration).to.be.greaterThan(1);
+    } finally {
+      ApolloServer.prototype.start = originalStart;
+    }
+
+    const shaResp = await client.get('/sha256');
+    expect(shaResp).to.have.status(200);
+    expect(shaResp.text).to.equal(sha1);
+    const gqlResp = await client
+      .post('/graphql')
+      .send({ query: '{ resources_v1 { name } }' });
+    expect(gqlResp).to.have.status(200);
+    expect(gqlResp.body.data.resources_v1[0].name).to.equal('sha1');
   });
 });

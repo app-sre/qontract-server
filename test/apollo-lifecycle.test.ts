@@ -94,21 +94,23 @@ describe('Apollo lifecycle ownership', () => {
     );
   });
 
-  it('attempts all stops even when one server fails to stop', async () => {
+  it('attempts all stops and releases state even when one server fails to stop', async () => {
     const lifecycle = new ApolloLifecycle();
     const broken = await makeServer(() => {
       throw new Error('stop failed');
     });
     const healthy = await makeServer();
-    let removed = 0;
+    let brokenRemoved = 0;
+    let healthyRemoved = 0;
     lifecycle.add('broken', broken, () => {
-      throw new Error('must not discard failed stop');
+      brokenRemoved++;
     });
     lifecycle.add('healthy', healthy, () => {
-      removed++;
+      healthyRemoved++;
     });
     await assert.rejects(() => lifecycle.stopAll(), /stop failed/);
-    assert.equal(removed, 1);
+    assert.equal(brokenRemoved, 1);
+    assert.equal(healthyRemoved, 1);
     assert.equal(lifecycle.acquire('broken'), undefined);
     assert.throws(
       () => healthy.assertStarted('expressMiddleware()'),
@@ -118,6 +120,28 @@ describe('Apollo lifecycle ownership', () => {
       () => lifecycle.add('late', healthy, () => {}),
       /shutting down/,
     );
+  });
+
+  it('releases state on failed retire so a later shutdown succeeds', async () => {
+    const lifecycle = new ApolloLifecycle();
+    const broken = await makeServer(() => {
+      throw new Error('stop failed');
+    });
+    const healthy = await makeServer();
+    let brokenRemoved = 0;
+    let healthyRemoved = 0;
+    lifecycle.add('broken', broken, () => {
+      brokenRemoved++;
+    });
+    lifecycle.add('healthy', healthy, () => {
+      healthyRemoved++;
+    });
+    await assert.rejects(() => lifecycle.retire('broken'), /stop failed/);
+    assert.equal(brokenRemoved, 1);
+    assert.equal(lifecycle.isRetiring('broken'), false);
+    assert.equal(lifecycle.acquire('broken'), undefined);
+    await lifecycle.stopAll();
+    assert.equal(healthyRemoved, 1);
   });
 
   it('waits for HTTP requests before stopping Apollo', async () => {
@@ -222,5 +246,34 @@ describe('Apollo lifecycle ownership', () => {
       /Timed out/,
     );
     await closed;
+  });
+
+  it('does not emit an unhandled rejection if stop fails after timeout', async () => {
+    const lifecycle = new ApolloLifecycle();
+    const release = deferred();
+    const apollo = await makeServer(async () => {
+      await release.promise;
+      throw new Error('late stop failure');
+    });
+    lifecycle.add('current', apollo, () => {});
+    const server = http.createServer();
+    await listen(server);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await assert.rejects(
+        () => shutdownHttpServer(server, lifecycle, 30),
+        /Timed out/,
+      );
+      release.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      release.resolve();
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
   });
 });

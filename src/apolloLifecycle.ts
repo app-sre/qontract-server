@@ -60,6 +60,20 @@ export class ApolloLifecycle {
     };
   }
 
+  isRetiring(sha: string): boolean {
+    return Boolean(this.servers.get(sha)?.retiring);
+  }
+
+  hasActiveRequests(sha: string): boolean {
+    return (this.servers.get(sha)?.activeRequests ?? 0) > 0;
+  }
+
+  whenRetired(sha: string): Promise<void> {
+    const entry = this.servers.get(sha);
+    if (!entry || !entry.retirement) return Promise.resolve();
+    return entry.retirement.catch(() => {});
+  }
+
   retire(sha: string): Promise<void> {
     const entry = this.servers.get(sha);
     if (!entry) return Promise.resolve();
@@ -71,14 +85,14 @@ export class ApolloLifecycle {
           entry.whenIdle = resolve;
         });
       }
-      await entry.server.stop();
-      entry.cleanup();
-      this.servers.delete(sha);
-    })().catch((error) => {
-      // Keep ownership and reject new queries; the next expiration can retry stop.
-      entry.retirement = undefined;
-      throw error;
-    });
+      try {
+        await entry.server.stop();
+      } finally {
+        // ApolloServer permanently enters 'stopped' even on stop errors, so always release state.
+        entry.cleanup();
+        this.servers.delete(sha);
+      }
+    })();
     return entry.retirement;
   }
 
@@ -128,8 +142,10 @@ export const shutdownHttpServer = async (
   timeoutMs = 15_000,
 ): Promise<void> => {
   let timer: ReturnType<typeof setTimeout>;
+  let timedOut = false;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
+      timedOut = true;
       server.closeAllConnections();
       reject(new Error('Timed out draining HTTP and Apollo servers'));
     }, timeoutMs);
@@ -141,8 +157,10 @@ export const shutdownHttpServer = async (
         else resolve();
       });
     });
+    if (timedOut) return;
     await lifecycle.stopAll();
   })();
+  drain.catch(() => {});
   try {
     await Promise.race([drain, deadline]);
   } finally {

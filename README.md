@@ -68,11 +68,13 @@ The shas will expire after a certain amount of time:
 ## Bundle lifecycle and shutdown
 
 Each retained bundle has its own Apollo server. When a historical bundle expires,
-new queries for that version return 404. Queries already running keep their bundle
-until execution finishes, even if the client disconnects. The Apollo server is
-then stopped and its bundle state removed. Retirement runs in the background so
-it does not delay loading a new bundle. Failed retirement is logged and ownership
-is retained for a later cleanup attempt.
+new queries for that version return 404 and do not refresh its expiration. Queries
+already running keep their bundle until execution finishes, even if the client
+disconnects. The Apollo server is then stopped and its bundle state removed. Idle
+expired bundles are stopped during reload, while bundles with active queries retire
+in the background so a slow query does not delay loading a new bundle. If stopping
+an Apollo server fails, the error is logged with its stack and the bundle state is
+still removed.
 
 One process-level handler manages `SIGINT` and `SIGTERM`. It stops accepting HTTP
 connections, drains requests and pending reload work, then stops all owned Apollo
