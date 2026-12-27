@@ -4,6 +4,11 @@ import { expressMiddleware } from '@as-integrations/express5';
 import { ApolloServerPluginCacheControlDisabled } from '@apollo/server/plugin/disabled';
 import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
 import express = require('express');
+import {
+  ApolloLifecycle,
+  RegisterApollo,
+  shutdownHttpServer,
+} from './apolloLifecycle';
 
 import promClient = require('prom-client');
 import * as db from './db';
@@ -75,6 +80,7 @@ const buildApolloServer = async (
   const server = new ApolloServer<IContext>({
     schema,
     introspection: true,
+    stopOnTerminationSignals: false,
     // qontract-server is an internal API with no cookie-based auth, so CSRF protection
     // is not needed and would break existing GET-based clients (qontract-reconcile, etc.)
     csrfPrevention: false,
@@ -150,6 +156,7 @@ const registerApolloServer = (
   app: express.Express,
   bundleSha: string,
   server: ApolloServer<IContext>,
+  own?: RegisterApollo,
 ) => {
   const middleware = expressMiddleware(server, {
     context: async (): Promise<IContext> => ({
@@ -158,7 +165,40 @@ const registerApolloServer = (
   });
   const expiration = Date.now() + BUNDLE_SHA_TTL;
 
-  app.get('shaRouters').set(bundleSha, middleware);
+  const lifecycle: ApolloLifecycle = app.get('apolloLifecycle');
+  const register = own ?? lifecycle.add.bind(lifecycle);
+  register(bundleSha, server, () => {
+    delete app.get('bundles')[bundleSha];
+    app.get('shaRouters').delete(bundleSha);
+    delete app.get('bundleCache')[bundleSha];
+    delete app.get('searchableFields')[bundleSha];
+    delete app.get('datafileSchemas')[bundleSha];
+    delete app.get('objectTypes')[bundleSha];
+    delete app.get('objectInterfaces')[bundleSha];
+    metrics.updateCacheMetrics(app);
+  });
+  app
+    .get('shaRouters')
+    .set(
+      bundleSha,
+      async (
+        req: express.Request,
+        res: express.Response,
+        next: express.NextFunction,
+      ) => {
+        const release = lifecycle.acquire(bundleSha);
+        if (!release) {
+          next();
+          return;
+        }
+        try {
+          // Await the integration's whole pipeline, even if the client disconnects.
+          await middleware(req, res, next);
+        } finally {
+          release();
+        }
+      },
+    );
 
   // add to the cache
 
@@ -170,10 +210,41 @@ const registerApolloServer = (
   app.set('latestBundleSha', bundleSha);
 };
 
+const formatError = (error: unknown): string =>
+  error instanceof Error
+    ? (error.stack ?? error.message)
+    : String(error ?? 'unknown error');
+
+// A started instance must have an owner, including when shutdown refuses registration.
+const buildAndRegisterApolloServer = async (
+  app: express.Express,
+  sha: string,
+  own?: RegisterApollo,
+) => {
+  const server = await buildApolloServer(app, sha);
+  try {
+    registerApolloServer(app, sha, server, own);
+  } catch (error) {
+    await server.stop().catch((stopError: unknown) => {
+      logger.error(
+        'failed to stop unregistered Apollo server for bundle %s: %s',
+        sha,
+        formatError(stopError),
+      );
+    });
+    throw error;
+  }
+};
+
 // remove expired bundles
-const removeExpiredBundles = (app: express.Express) => {
+const removeExpiredBundles = async (app: express.Express) => {
+  const lifecycle: ApolloLifecycle = app.get('apolloLifecycle');
+  const idleRetirements: Promise<void>[] = [];
   for (const [sha, cacheInfoObj] of Object.entries(app.get('bundleCache'))) {
     if (sha === app.get('latestBundleSha')) {
+      continue;
+    }
+    if (lifecycle.isRetiring(sha)) {
       continue;
     }
 
@@ -181,32 +252,29 @@ const removeExpiredBundles = (app: express.Express) => {
     if (cacheInfo.expiration < Date.now()) {
       logger.info('removing expired bundle: %s', sha);
 
-      delete app.get('bundles')[sha];
-
-      // remove from shaRouters map
-      app.get('shaRouters').delete(sha);
-
-      // remove from bundleCache
-      delete app.get('bundleCache')[sha];
-
-      // remove from searchableFields
-      delete app.get('searchableFields')[sha];
-
-      // remove from datafileSchemas
-      delete app.get('datafileSchemas')[sha];
-
-      // remove from objectTypes
-      delete app.get('objectTypes')[sha];
-
-      // remove from objectInterfaces
-      delete app.get('objectInterfaces')[sha];
+      // Await idle retirements so heap and cache state clear promptly;
+      // bundles with active queries retire in the background so they never block reload.
+      const hasActive = lifecycle.hasActiveRequests(sha);
+      const retirement = lifecycle.retire(sha).catch((error: unknown) => {
+        logger.error(
+          'failed to retire Apollo server for bundle %s: %s',
+          sha,
+          formatError(error),
+        );
+      });
+      if (!hasActive) {
+        idleRetirements.push(retirement);
+      }
     }
   }
+  await Promise.all(idleRetirements);
 };
 
 // Create application
 export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
   const app: express.Express = express();
+  const lifecycle = new ApolloLifecycle();
+  app.set('apolloLifecycle', lifecycle);
 
   // Create the initial `bundles` object. This object will have this shape:
   // bundles:
@@ -217,7 +285,7 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
   app.set('bundleCache', {});
 
   // Per-SHA router map: sha -> Apollo expressMiddleware
-  app.set('shaRouters', new Map<string, express.Router>());
+  app.set('shaRouters', new Map<string, express.RequestHandler>());
 
   // Middleware for prom metrics
   app.use(metrics.metricsMiddleware);
@@ -262,7 +330,10 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
         const sha = graphqlshaMatch[1];
         res.locals.bundleSha = sha;
         const bundleCache = app.get('bundleCache');
-        if (Object.prototype.hasOwnProperty.call(bundleCache, sha)) {
+        if (
+          Object.prototype.hasOwnProperty.call(bundleCache, sha) &&
+          !lifecycle.isRetiring(sha)
+        ) {
           bundleCache[sha].expiration = Date.now() + BUNDLE_SHA_TTL;
         }
       }
@@ -284,55 +355,89 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
       if (sha) {
         const handler = app.get('shaRouters').get(sha);
         if (handler) {
-          handler(req, res, next);
-          return;
+          return handler(req, res, next);
         }
       }
       next();
     },
   );
 
-  for (const bp of bundlePromises) {
-    const bundle = await bp;
-    const sha = bundle.fileHash;
-    app.get('bundles')[sha] = bundle;
-    logger.info('loading initial bundle %s', sha);
-    const server = await buildApolloServer(app, sha);
-    registerApolloServer(app, sha, server);
+  try {
+    for (const bp of bundlePromises) {
+      const bundle = await bp;
+      const sha = bundle.fileHash;
+      if (app.get('shaRouters').has(sha)) {
+        const bundleCache = app.get('bundleCache');
+        if (Object.prototype.hasOwnProperty.call(bundleCache, sha)) {
+          bundleCache[sha].expiration = Date.now() + BUNDLE_SHA_TTL;
+        }
+        app.set('latestBundleSha', sha);
+        continue;
+      }
+      app.get('bundles')[sha] = bundle;
+      logger.info('loading initial bundle %s', sha);
+      await buildAndRegisterApolloServer(app, sha);
+    }
+  } catch (error) {
+    await lifecycle.stopAll().catch((stopError: unknown) => {
+      logger.error(
+        'failed to stop Apollo servers after startup failure: %s',
+        formatError(stopError),
+      );
+    });
+    throw error;
   }
 
   app.post('/reload', async (req: express.Request, res: express.Response) => {
-    let bundle: db.Bundle;
+    await lifecycle.trackLoad(async (own) => {
+      let bundle: db.Bundle;
 
-    try {
-      // fetch the new bundle
-      bundle = await db.bundleFromEnvironment();
-    } catch (e) {
-      res.status(503).send('error parsing bundle, not replacing');
-      return;
-    }
+      try {
+        // fetch the new bundle
+        bundle = await db.bundleFromEnvironment();
+      } catch (e) {
+        res.status(503).send('error parsing bundle, not replacing');
+        return;
+      }
 
-    // store it in the `bundles` object
-    const bundleSha = bundle.fileHash;
+      // store it in the `bundles` object
+      const bundleSha = bundle.fileHash;
 
-    if (app.get('bundles')[bundleSha]) {
-      logger.info('skipping reload, data already loaded');
+      if (lifecycle.isRetiring(bundleSha)) {
+        await lifecycle.whenRetired(bundleSha);
+      }
+
+      if (app.get('bundles')[bundleSha]) {
+        const bundleCache = app.get('bundleCache');
+        if (Object.prototype.hasOwnProperty.call(bundleCache, bundleSha)) {
+          bundleCache[bundleSha].expiration = Date.now() + BUNDLE_SHA_TTL;
+        }
+        if (app.get('latestBundleSha') !== bundleSha) {
+          app.set('latestBundleSha', bundleSha);
+          metrics.updateResourceMetrics(bundle);
+          logger.info(
+            'switching latest bundle to already loaded sha: %s',
+            bundleSha,
+          );
+        } else {
+          logger.info('skipping reload, data already loaded');
+        }
+        res.send();
+        return;
+      }
+
+      await removeExpiredBundles(app);
+
+      app.get('bundles')[bundleSha] = bundle;
+      // register a new server exposing this bundle
+      await buildAndRegisterApolloServer(app, bundleSha, own);
+
+      metrics.updateResourceMetrics(bundle);
+      metrics.updateCacheMetrics(app);
+
+      logger.info('bundle loaded: %s', bundleSha);
       res.send();
-      return;
-    }
-
-    removeExpiredBundles(app);
-
-    app.get('bundles')[bundleSha] = bundle;
-    // register a new server exposing this bundle
-    const server = await buildApolloServer(app, bundleSha);
-    registerApolloServer(app, bundleSha, server);
-
-    metrics.updateResourceMetrics(bundle);
-    metrics.updateCacheMetrics(app);
-
-    logger.info('bundle loaded: %s', bundleSha);
-    res.send();
+    });
   });
 
   app.get('/sha256', (req: express.Request, res: express.Response) => {
@@ -545,22 +650,35 @@ export const appFromBundle = async (bundlePromises: Promise<db.Bundle>[]) => {
   return app;
 };
 
+// One owner for HTTP draining and every per-bundle Apollo instance.
+export const startHttpServer = (app: express.Express, port = 4000) => {
+  const server = app.listen({ port }, () => {
+    logger.info('Running at http://localhost:%s/graphql', port);
+  });
+  let shutdown: Promise<void> | undefined;
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      if (shutdown) return;
+      logger.info('%s received, draining HTTP and Apollo servers', signal);
+      shutdown = shutdownHttpServer(server, app.get('apolloLifecycle'));
+      void shutdown.then(
+        () => {
+          logger.info('HTTP and Apollo servers stopped');
+        },
+        (error: unknown) => {
+          logger.error('server shutdown failed: %s', formatError(error));
+          process.exit(1);
+        },
+      );
+    });
+  }
+  return server;
+};
+
 // If this is main, load an app from the environment and run the server.
 if (require.main === module) {
   appFromBundle(db.getInitialBundles()).then((app) => {
-    const server = app.listen({ port: 4000 }, () => {
-      logger.info('Running at http://localhost:4000/graphql');
-    });
-
-    for (const signal of ['SIGINT', 'SIGTERM']) {
-      process.on(signal, () => {
-        logger.info(`${signal} received, shutting down HTTP server`);
-        server.close(() => {
-          logger.info('HTTP server closed');
-        });
-      });
-    }
-
+    startHttpServer(app);
     metrics.updateCacheMetrics(app);
     metrics.updateResourceMetrics(
       app.get('bundles')[app.get('latestBundleSha')],
